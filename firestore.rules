@@ -108,7 +108,10 @@ service cloud.firestore {
 
       match /profile/data {
         allow get: if isOwner(userId) || isAdmin();
-        allow create: if isOwner(userId) && isValidUserProfile(incoming());
+        allow create: if isOwner(userId) &&
+                      isValidUserProfile(incoming()) &&
+                      incoming().role == (request.auth.token.email == 'kaltrina99a@gmail.com' ? 'superadmin' : 'tenant') &&
+                      incoming().isApproved == (request.auth.token.email == 'kaltrina99a@gmail.com');
         allow update: if (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['lastActive', 'activeLocationId', 'impersonatingUid'])) ||
                       isAdmin();
       }

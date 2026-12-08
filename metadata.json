@@ -1,6 +1,6 @@
 {
-  "name": "Barista Stock Master",
-  "description": "Enterprise-grade multi-tenant inventory SaaS for coffee chains. Features AI-powered stock auditing, market intelligence, multi-location support, and a Super Admin control center for tenant feature provisioning (tab-based configuration).",
+  "name": "Barista.OS",
+  "description": "Café operations dashboard for inventory, sales and restock history, multi-location management, supplier insights, and AI-assisted stock analysis.",
   "requestFramePermissions": [
     "camera"
   ],

@@ -347,10 +347,15 @@ export const inventoryService = {
   },
 
   getAllTenants: async (): Promise<UserProfile[]> => {
-    // Call our new Node backend API to bypass client permission issues and allow local fallback
+    // The server endpoint is an admin-only fallback; Firestore remains the source of truth.
     let serverTenants: UserProfile[] = [];
     try {
-      const response = await fetch('/api/tenants');
+      const user = auth.currentUser;
+      if (!user) throw new Error("User not authenticated");
+      const token = await user.getIdToken();
+      const response = await fetch('/api/tenants', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
       if (response.ok) {
         const data = await response.json();
         serverTenants = Array.isArray(data) ? data : [];
