@@ -26,6 +26,7 @@ import {
   Cell
 } from 'recharts';
 import { Location, UserProfile } from '../../../types';
+import { auth } from '../../../services/firebase';
 
 interface RegionIntelProps {
   locations: Location[];
@@ -288,10 +289,14 @@ export const RegionIntel: React.FC<RegionIntelProps> = ({
     }, 1800);
 
     try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("User not authenticated");
+      const token = await user.getIdToken();
       const response = await fetch('/api/gemini/market-intel', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({ country, region })
       });

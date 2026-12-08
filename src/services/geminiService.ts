@@ -4,14 +4,22 @@
  */
 
 import { SoldItem, ProductInfo } from "../types";
+import { auth } from "./firebase";
 
 async function fetchGemini(endpoint: string, base64Image: string, mimeType: string) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  const token = await user.getIdToken();
+
   // Extract base64 part if it's a data URL
   const data = base64Image.split(',')[1] || base64Image;
   
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    },
     body: JSON.stringify({ image: data, mimeType })
   });
 

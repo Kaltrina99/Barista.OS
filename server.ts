@@ -6,7 +6,7 @@ import fs from "fs-extra";
 import dotenv from "dotenv";
 import admin from "firebase-admin";
 
-dotenv.config();
+dotenv.config({ path: [".env.local", ".env"] });
 
 // Initialize Firebase Admin if environment variables are present
 let dbAdmin: admin.firestore.Firestore | null = null;
@@ -88,31 +88,8 @@ fs.ensureDirSync(DATA_DIR);
 const getStoragePath = (uid: string, category: string) => path.join(DATA_DIR, uid, `${category}.json`);
 
 async function getData(uid: string, category: string) {
-  let results: any[] = [];
-  // Try Firebase first if admin is available
-  if (dbAdmin) {
-    try {
-      const snapshot = await dbAdmin.collection(category).get();
-      if (!snapshot.empty) {
-        results = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      }
-    } catch (e: any) {
-      const msg = e?.message || String(e);
-      if (msg.includes("UNAUTHENTICATED") || e?.code === 16) {
-        console.info("[Firebase Storage Hub] Missing or expired Google Cloud credentials in environment. Fallback to local file persistence mode enabled.");
-        dbAdmin = null;
-      } else {
-        console.warn(`Firestore read failed for ${category}, falling back to local:`, msg);
-      }
-    }
-  }
-
-  if (results.length === 0) {
-    const filePath = getStoragePath(uid, category);
-    if (await fs.pathExists(filePath)) {
-      results = await fs.readJSON(filePath);
-    }
-  }
+  const filePath = getStoragePath(uid, category);
+  const results: any[] = await fs.pathExists(filePath) ? await fs.readJSON(filePath) : [];
 
   // Final deduplication by ID before returning to frontend
   const dedupeMap = new Map();
@@ -133,14 +110,65 @@ async function saveData(uid: string, category: string, data: any) {
 }
 
 // Gemini Setup
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
+const ai = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'barista-os',
+        }
+      }
+    })
+  : null;
+
+const requireAi: express.RequestHandler = (_req, res, next) => {
+  if (!ai) {
+    res.status(503).json({ error: "AI service is not configured" });
+    return;
   }
-});
+  next();
+};
+
+const requireAuthenticatedUser: express.RequestHandler = async (req, res, next) => {
+  const authorization = req.header("authorization");
+  if (!authorization?.startsWith("Bearer ")) {
+    res.status(401).json({ error: "Authentication required" });
+    return;
+  }
+  if (!dbAdmin) {
+    res.status(503).json({ error: "Authentication service is not configured" });
+    return;
+  }
+
+  try {
+    const decodedToken = await admin.auth().verifyIdToken(authorization.slice("Bearer ".length));
+    res.locals.authenticatedUid = decodedToken.uid;
+    res.locals.authenticatedEmail = decodedToken.email;
+    next();
+  } catch (error) {
+    console.error("API authentication failed:", error);
+    res.status(401).json({ error: "Invalid authentication token" });
+  }
+};
+
+const requireSuperadmin: express.RequestHandler = async (_req, res, next) => {
+  if (res.locals.authenticatedEmail === "kaltrina99a@gmail.com") {
+    next();
+    return;
+  }
+
+  try {
+    const profile = await dbAdmin!.doc(`profiles/${res.locals.authenticatedUid}`).get();
+    if (profile.data()?.role === "superadmin") {
+      next();
+      return;
+    }
+    res.status(403).json({ error: "Administrator access required" });
+  } catch (error) {
+    console.error("Admin authorization failed:", error);
+    res.status(500).json({ error: "Unable to verify administrator access" });
+  }
+};
 
 // Helper for image parts
 const fileToPart = (base64Data: string, mimeType: string) => ({
@@ -153,12 +181,12 @@ const fileToPart = (base64Data: string, mimeType: string) => ({
 // API Routes
 const apiRouter = express.Router();
 
-apiRouter.post("/gemini/analyze-sales", async (req, res) => {
+apiRouter.post("/gemini/analyze-sales", requireAuthenticatedUser, requireAi, async (req, res) => {
   const { image, mimeType } = req.body;
   try {
     const prompt = "You are a café inventory assistant. Analyze this photo of a sales log, receipt, or daily tally sheet from a café. Extract all the items sold and their total quantities for the day. If prices are visible per item, extract them too. Return the results as a JSON array of objects, where each object has a 'name' (string, common lowercase name like 'coffee', 'water', 'croissant'), 'quantity' (number), and 'price' (number, optional, the unit price or total item price if distinguishable). Sum up quantities if the same item appears multiple times. Only include items that were sold.";
 
-    const response = await ai.models.generateContent({
+    const response = await ai!.models.generateContent({
       model: "gemini-3.5-flash",
       contents: { parts: [fileToPart(image, mimeType), { text: prompt }] },
       config: {
@@ -185,16 +213,16 @@ apiRouter.post("/gemini/analyze-sales", async (req, res) => {
     res.json(JSON.parse(response.text));
   } catch (error) {
     console.error("Gemini Sales Sync Error:", error);
-    res.status(500).json({ error: "Analysis failed", details: error instanceof Error ? error.message : String(error) });
+    res.status(500).json({ error: "Analysis failed" });
   }
 });
 
-apiRouter.post("/gemini/analyze-restock", async (req, res) => {
+apiRouter.post("/gemini/analyze-restock", requireAuthenticatedUser, requireAi, async (req, res) => {
   const { image, mimeType } = req.body;
   try {
     const prompt = "You are a café inventory assistant. Analyze this photo of a delivery note, invoice, or restock log. Extract all the items that have been restocked (added to inventory) and their quantities. Also extract the cost or unit price for each item if available. Return the results as a JSON array of objects, where each object has a 'name' (string, common lowercase), 'quantity' (number), and 'price' (number, the unit cost if found). Sum up quantities if the same item appears multiple times.";
 
-    const response = await ai.models.generateContent({
+    const response = await ai!.models.generateContent({
       model: "gemini-3.5-flash",
       contents: { parts: [fileToPart(image, mimeType), { text: prompt }] },
       config: {
@@ -221,16 +249,16 @@ apiRouter.post("/gemini/analyze-restock", async (req, res) => {
     res.json(JSON.parse(response.text));
   } catch (error) {
     console.error("Gemini Restock Sync Error:", error);
-    res.status(500).json({ error: "Analysis failed", details: error instanceof Error ? error.message : String(error) });
+    res.status(500).json({ error: "Analysis failed" });
   }
 });
 
-apiRouter.post("/gemini/identify", async (req, res) => {
+apiRouter.post("/gemini/identify", requireAuthenticatedUser, requireAi, async (req, res) => {
   const { image, mimeType } = req.body;
   try {
     const prompt = "You are a professional café consultant and logistics expert. Identify the product in this photo (e.g. specific coffee beans, milk brand, syrup flavor, obscure pastry). 1. Identify its name. 2. List its main contents or ingredients. 3. Provide a brief description of its profile. 4. Suggest 3 reliable substitutes if this specific item is unavailable in stock. Search the web if needed to find current market-leading alternatives.";
 
-    const response = await ai.models.generateContent({
+    const response = await ai!.models.generateContent({
       model: "gemini-3.5-flash",
       contents: { parts: [fileToPart(image, mimeType), { text: prompt }] },
       config: {
@@ -255,11 +283,11 @@ apiRouter.post("/gemini/identify", async (req, res) => {
     res.json(JSON.parse(response.text));
   } catch (error) {
     console.error("Gemini Intel Error:", error);
-    res.status(500).json({ error: "Identification failed", details: error instanceof Error ? error.message : String(error) });
+    res.status(500).json({ error: "Identification failed" });
   }
 });
 
-apiRouter.post("/gemini/market-intel", async (req, res) => {
+apiRouter.post("/gemini/market-intel", requireAuthenticatedUser, requireAi, async (req, res) => {
   const { country, region } = req.body;
   if (!country) {
     return res.status(400).json({ error: "Country is required" });
@@ -273,7 +301,7 @@ Region/City: ${region || "Any Major City"}
 
 Return exactly a JSON object matching the requested schema. Ensure all data is realistically grounded, using Google Search to fetch actual, current inflation rates and actual wholesalers or wholesale alternatives in ${country} with real prices if found.`;
 
-    const response = await ai.models.generateContent({
+    const response = await ai!.models.generateContent({
       model: "gemini-3.5-flash",
       contents: prompt,
       config: {
@@ -326,18 +354,18 @@ Return exactly a JSON object matching the requested schema. Ensure all data is r
     res.json(JSON.parse(response.text));
   } catch (error) {
     console.error("Market Intel Error:", error);
-    res.status(500).json({ error: "Failed to generate market intelligence", details: error instanceof Error ? error.message : String(error) });
+    res.status(500).json({ error: "Failed to generate market intelligence" });
   }
 });
 
-apiRouter.get("/inventory", async (req, res) => {
-  const uid = req.headers['x-user-id'] as string || 'default';
+apiRouter.get("/inventory", requireAuthenticatedUser, async (_req, res) => {
+  const uid = res.locals.authenticatedUid as string;
   const data = await getData(uid, 'inventory');
   res.json(data);
 });
 
-apiRouter.post("/inventory", async (req, res) => {
-  const uid = req.headers['x-user-id'] as string || 'default';
+apiRouter.post("/inventory", requireAuthenticatedUser, async (req, res) => {
+  const uid = res.locals.authenticatedUid as string;
   const items = await getData(uid, 'inventory');
   const newItem = { ...req.body, id: Math.random().toString(36).substr(2, 9) };
   items.push(newItem);
@@ -345,7 +373,7 @@ apiRouter.post("/inventory", async (req, res) => {
   res.json(newItem);
 });
 
-apiRouter.get("/tenants", async (req, res) => {
+apiRouter.get("/tenants", requireAuthenticatedUser, requireSuperadmin, async (_req, res) => {
   try {
     if (dbAdmin) {
       try {
@@ -385,13 +413,6 @@ apiRouter.get("/tenants", async (req, res) => {
     console.error("Fetch Tenants Error:", error);
     res.status(500).json({ error: "Failed to fetch tenants" });
   }
-});
-
-// Added missing auth route reported as failing 404/200 HTML
-apiRouter.all("/auth/google", async (req, res) => {
-  // This is likely called to sync session or verify backend token
-  // For now, return a success response to stop the non-JSON error
-  res.json({ success: true, message: "Backend auth sync complete" });
 });
 
 // Implementation of the suggested router pattern
